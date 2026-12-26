@@ -48,17 +48,43 @@ class GNMState:
     self.id_sampler = semantic_sampler.IdentitySampler()
     self._landmark_models = {}
     self._gmr_model = None
+    self._openxr_conv = None
     self._predict_lock = threading.Lock()
+    self._session_image = None
+    self._session_box = None
+    self._session_expression = None
     print(
         f"Ready: {self.template_vertices.shape[0]} vertices,"
         f" {self.triangles.shape[0]} triangles,"
         f" id_dim={self.gnm.identity_dim}, expr_dim={self.gnm.expression_dim}."
     )
 
-  def _ensure_predictors(self, landmark_preset: str):
-    """Lazy-loads GLR and GMR models on first image upload."""
+  @staticmethod
+  def _decode_image(image_bytes: bytes) -> np.ndarray:
+    from PIL import Image, ImageOps
+
+    pil_img = Image.open(io.BytesIO(image_bytes))
+    pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+    return np.asarray(pil_img, dtype=np.uint8)
+
+  @staticmethod
+  def _opencv_rotations_to_opengl(rotations: np.ndarray) -> np.ndarray:
+    """Converts GMR root joint rotation from OpenCV (+Y down) to OpenGL (+Y up)."""
+    from scipy.spatial.transform import Rotation
+
+    out = np.asarray(rotations, dtype=np.float32).copy()
+    opencv_to_opengl = np.diag([1.0, -1.0, -1.0])
+    root_mat = Rotation.from_rotvec(out[0]).as_matrix()
+    out[0] = (
+        Rotation.from_matrix(opencv_to_opengl @ root_mat)
+        .as_rotvec()
+        .astype(np.float32)
+    )
+    return out
+
+  def _ensure_landmark_model(self, landmark_preset: str):
+    """Lazy-loads the GLR landmark model."""
     from gnm.prediction.models import catalog
-    from gnm.prediction.predictors import gmr
     from gnm.prediction.predictors import landmarks
 
     preset_enum = catalog.LandmarkModelPreset(landmark_preset)
@@ -69,6 +95,13 @@ class GNMState:
           variant=gnm_numpy.GNMVariant.HEAD,
           preset=preset_enum,
       )
+    return self._landmark_models[landmark_preset]
+
+  def _ensure_gmr_model(self):
+    """Lazy-loads the GMR 3D head model."""
+    from gnm.prediction.models import catalog
+    from gnm.prediction.predictors import gmr
+
     if self._gmr_model is None:
       print("Loading GMR 3D head model (vit_large)...")
       self._gmr_model = gmr.GMRModel.from_remote(
@@ -77,30 +110,146 @@ class GNMState:
           preset=catalog.GMRModelPreset.VIT_LARGE,
           signature="inference_with_camera_to_image",
       )
-    return self._landmark_models[landmark_preset], self._gmr_model
+    return self._gmr_model
 
-  def predict_from_image(
-      self, image_bytes: bytes, landmark_preset: str = "edge_xxs"
-  ):
-    """Predicts GNM Head identity, expression, and pose from a portrait image."""
-    from gnm.prediction.predictors.core import camera
+  def step_detect(self, image_bytes: bytes, landmark_preset: str = "edge_xxs"):
+    """Step 1: Decodes image and detects the face bounding box."""
     from gnm.prediction.predictors.detectors import iterative_detector
-    from PIL import Image, ImageOps
 
-    pil_img = Image.open(io.BytesIO(image_bytes))
-    pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
-    image = np.asarray(pil_img, dtype=np.uint8)
+    image = self._decode_image(image_bytes)
     height, width = image.shape[:2]
 
     with self._predict_lock:
-      landmark_model, gmr_model = self._ensure_predictors(landmark_preset)
+      landmark_model = self._ensure_landmark_model(landmark_preset)
       detector = iterative_detector.IterativeDetector(model=landmark_model)
       boxes = detector.predict_from_image(image)
       if not boxes:
         raise ValueError(
             "No face detected in the image. Try a clearer front-facing portrait."
         )
-      roi = gmr_model.roi_from_box(boxes[0])
+      box = boxes[0]
+      self._session_image = image
+      self._session_box = box
+
+    return {
+        "image_size": [int(width), int(height)],
+        "box": {
+            "x": float(box.top_left[0]),
+            "y": float(box.top_left[1]),
+            "w": float(box.size[0]),
+            "h": float(box.size[1]),
+            "confidence": float(box.confidence),
+        },
+    }
+
+  def step_landmarks(self, landmark_preset: str = "edge_xxs"):
+    """Step 2: Predicts 729 dense 2D landmarks + contour connectivity."""
+    if self._session_image is None or self._session_box is None:
+      raise ValueError("Run face detection first.")
+
+    with self._predict_lock:
+      landmark_model = self._ensure_landmark_model(landmark_preset)
+      roi = landmark_model.roi_from_box(self._session_box)
+      pred = landmark_model.predict_from_image(self._session_image, roi=roi)
+      coords = np.asarray(pred.image_coordinates[0], dtype=np.float32)
+      links = landmark_model.decoder.metadata.connectivity
+      edges = (
+          [[int(link.first), int(link.second)] for link in links]
+          if links
+          else []
+      )
+
+    return {
+        "num_landmarks": int(coords.shape[0]),
+        "landmarks": coords.tolist(),
+        "connectivity": edges,
+    }
+
+  def _project_photo_texture(
+      self, image: np.ndarray, verts_cv: np.ndarray, k: np.ndarray
+  ) -> np.ndarray:
+    """Projects photo RGB colors onto front-facing vertices with angle blending."""
+    h, w = image.shape[:2]
+    fx, fy, cx, cy = float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])
+
+    # Compute smooth per-vertex normals in OpenCV camera space (+Z forward).
+    tris = self.triangles
+    v0 = verts_cv[tris[:, 0]]
+    v1 = verts_cv[tris[:, 1]]
+    v2 = verts_cv[tris[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    vn = np.zeros_like(verts_cv, dtype=np.float32)
+    np.add.at(vn, tris[:, 0], fn)
+    np.add.at(vn, tris[:, 1], fn)
+    np.add.at(vn, tris[:, 2], fn)
+    norms = np.linalg.norm(vn, axis=1, keepdims=True)
+    vn = np.divide(vn, np.maximum(norms, 1e-8))
+
+    # Project vertices to image pixel coordinates.
+    z = np.maximum(verts_cv[:, 2], 1e-4)
+    u = fx * (verts_cv[:, 0] / z) + cx
+    v = fy * (verts_cv[:, 1] / z) + cy
+    in_bounds = (u >= 0) & (u <= w - 1) & (v >= 0) & (v <= h - 1)
+
+    # Bilinear sample from photo.
+    u_clamped = np.clip(u, 0.0, w - 1.001)
+    v_clamped = np.clip(v, 0.0, h - 1.001)
+    x0 = np.floor(u_clamped).astype(np.int32)
+    y0 = np.floor(v_clamped).astype(np.int32)
+    dx = (u_clamped - x0)[:, None]
+    dy = (v_clamped - y0)[:, None]
+    img_f = image.astype(np.float32) / 255.0
+    c00 = img_f[y0, x0]
+    c10 = img_f[y0, x0 + 1]
+    c01 = img_f[y0 + 1, x0]
+    c11 = img_f[y0 + 1, x0 + 1]
+    sampled = (
+        c00 * (1.0 - dx) * (1.0 - dy)
+        + c10 * dx * (1.0 - dy)
+        + c01 * (1.0 - dx) * dy
+        + c11 * dx * dy
+    )
+
+    # Front-facing blend weight (in OpenCV space, camera looks along +Z so
+    # front-facing surface normals point toward -Z).
+    facing = np.clip((-vn[:, 2] - 0.12) / 0.45, 0.0, 1.0)
+    # Keep eyes clean from skin bleed if possible, but let skin/brows/lips pop.
+    weight = (facing * in_bounds.astype(np.float32))[:, None]
+
+    # Estimate natural skin base color from most front-facing skin vertices.
+    sample_mask = (facing > 0.7) & in_bounds
+    if "skin" in self.gnm.vertex_group_names:
+      skin_mask = np.zeros(len(verts_cv), dtype=bool)
+      skin_mask[self.gnm.vertex_group_indices("skin")] = True
+      if np.any(sample_mask & skin_mask):
+        sample_mask = sample_mask & skin_mask
+    if np.any(sample_mask):
+      base_color = np.median(sampled[sample_mask], axis=0)
+    else:
+      base_color = np.array([0.72, 0.56, 0.48], dtype=np.float32)
+
+    # Blend projected photo with base skin color (smooth transition on sides/back).
+    out = sampled * weight + base_color[None, :] * (1.0 - weight)
+    # Softly lift pupils dark so gaze reads clearly.
+    if "pupils" in self.gnm.vertex_group_names:
+      out[self.gnm.vertex_group_indices("pupils")] *= 0.25
+    # Convert sRGB -> linear for Three.js vertex colors.
+    out = np.clip(out, 0.0, 1.0)
+    out = np.where(out <= 0.04045, out / 12.92, ((out + 0.055) / 1.055) ** 2.4)
+    return out.astype(np.float32)
+
+  def step_gmr(self):
+    """Step 3: Predicts 3D GNM Head params (upright + camera-space overlay)."""
+    from gnm.prediction.predictors.core import camera
+
+    if self._session_image is None or self._session_box is None:
+      raise ValueError("Run face detection first.")
+
+    image = self._session_image
+    height, width = image.shape[:2]
+    with self._predict_lock:
+      gmr_model = self._ensure_gmr_model()
+      roi = gmr_model.roi_from_box(self._session_box)
       intrinsics = camera.PinholeIntrinsics.from_image_sizes([(width, height)])
       prediction = gmr_model.predict_from_rois(
           [image],
@@ -108,16 +257,94 @@ class GNMState:
           camera_to_image=intrinsics.crop([roi]),
       )
 
+    identity = np.asarray(prediction.identity[0], dtype=np.float32)
+    expression = np.asarray(prediction.expression[0], dtype=np.float32)
+    rotations_cv = np.asarray(prediction.rotations[0], dtype=np.float32)
+    translation_cv = np.asarray(prediction.translation[0], dtype=np.float32)
+    self._session_expression = expression
+
+    # Camera-space vertices for exact 3D overlay projection onto the photo.
+    with _LOCK:
+      verts_cv = np.asarray(
+          self.gnm(
+              identity=identity,
+              expression=expression,
+              rotations=rotations_cv,
+              translation=translation_cv,
+          ),
+          dtype=np.float32,
+      )
+
+    # Convert to OpenGL (+Y up, -Z forward) relative to camera for WebGL overlay.
+    verts_overlay = verts_cv.copy()
+    verts_overlay[:, 1] *= -1.0
+    verts_overlay[:, 2] *= -1.0
+
+    k = np.asarray(intrinsics.camera_to_image[0], dtype=np.float32)
+    projected_colors = self._project_photo_texture(image, verts_cv, k)
+    rotations_gl = self._opencv_rotations_to_opengl(rotations_cv)
     return {
-        "identity": np.asarray(prediction.identity[0], dtype=np.float32).tolist(),
-        "expression": np.asarray(
-            prediction.expression[0], dtype=np.float32
-        ).tolist(),
-        "rotations": np.asarray(
-            prediction.rotations[0], dtype=np.float32
-        ).tolist(),
+        "identity": identity.tolist(),
+        "expression": expression.tolist(),
+        "rotations": rotations_gl.tolist(),
         "image_size": [int(width), int(height)],
+        "camera_intrinsics": {
+            "fx": float(k[0, 0]),
+            "fy": float(k[1, 1]),
+            "cx": float(k[0, 2]),
+            "cy": float(k[1, 2]),
+        },
+        "overlay_vertices_b64": base64.b64encode(
+            verts_overlay.tobytes()
+        ).decode("ascii"),
+        "projected_colors_b64": base64.b64encode(
+            projected_colors.tobytes()
+        ).decode("ascii"),
     }
+
+  def step_openxr(self, expression=None):
+    """Step 4: Maps 383-D PCA expression to 68 OpenXR blendshape values."""
+    from gnm.shape.conversion.openxr import openxr_conversion
+
+    if expression is not None:
+      expr_arr = np.asarray(expression, dtype=np.float32)
+    elif self._session_expression is not None:
+      expr_arr = self._session_expression
+    else:
+      raise ValueError("No expression available. Run 3D reconstruction first.")
+
+    with self._predict_lock:
+      if self._openxr_conv is None:
+        print("Loading OpenXR expression mapper (V4, ~2.7 MB)...")
+        self._openxr_conv = openxr_conversion.OpenXRConversion.from_remote(
+            gnm_numpy.GNMMajorVersion.V4
+        )
+      values = np.asarray(
+          self._openxr_conv.pca_to_openxr(expr_arr), dtype=np.float32
+      )
+      names = None
+      mapper = getattr(self._openxr_conv, "_mapper", None)
+      if mapper is not None:
+        meta = getattr(mapper, "metadata", None)
+        if meta is not None and getattr(meta, "output_expression_names", None):
+          names = list(meta.output_expression_names)
+      if not names or len(names) != len(values):
+        names = [f"blendshape_{i:02d}" for i in range(len(values))]
+
+    items = [
+        {"name": n, "value": float(np.clip(v, 0.0, 1.0))}
+        for n, v in zip(names, values, strict=True)
+    ]
+    return {"blendshapes": items}
+
+  def predict_from_image(
+      self, image_bytes: bytes, landmark_preset: str = "edge_xxs"
+  ):
+    """Runs all 3 steps sequentially and returns combined results."""
+    det = self.step_detect(image_bytes, landmark_preset=landmark_preset)
+    lm = self.step_landmarks(landmark_preset=landmark_preset)
+    gmr_out = self.step_gmr()
+    return {**gmr_out, "box": det["box"], "landmarks": lm["landmarks"]}
 
   def info(self):
     center = self.template_vertices.mean(axis=0).tolist()
@@ -249,10 +476,175 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: rgba(79, 140, 255, 0.18); border-color: var(--accent); color: #fff;
   }
   button.danger:hover { border-color: var(--danger); color: #ff8e9e; }
+  #workspace {
+    display: grid;
+    grid-template-columns: 1fr;
+    position: relative;
+    overflow: hidden;
+    min-width: 0;
+  }
+  #workspace.compare {
+    grid-template-columns: 1fr;
+    grid-template-rows: 46% 54%;
+  }
+  #comparePane {
+    display: none;
+    position: relative;
+    background: #0b0d11;
+    border-bottom: 1px solid var(--border);
+    flex-direction: column;
+    overflow: hidden;
+    padding: 8px 10px 10px;
+    gap: 6px;
+  }
+  #workspace.compare #comparePane {
+    display: flex;
+  }
+  #pipelineHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  #stepBar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .step-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(15, 17, 21, 0.85);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .step-pill.active {
+    border-color: var(--accent);
+    color: #fff;
+    background: rgba(79, 140, 255, 0.25);
+  }
+  .step-pill.done {
+    border-color: #35c48b;
+    color: #8cf0c6;
+    background: rgba(53, 196, 139, 0.16);
+  }
+  #pipelineGrid {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .pipeline-card {
+    position: relative;
+    background: #131720;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  .pipeline-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    padding: 5px 8px;
+    background: rgba(23, 26, 33, 0.92);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .pipeline-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: #0a0c10;
+  }
+  .pipeline-body img {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+  .pipeline-overlay-canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+    pointer-events: none;
+  }
+  .pipeline-placeholder {
+    font-size: 11px;
+    color: var(--muted);
+    text-align: center;
+    padding: 12px;
+  }
+  #openxrPanel {
+    width: 100%;
+    height: 100%;
+    overflow-y: auto;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    align-self: stretch;
+  }
+  .oxr-row {
+    display: grid;
+    grid-template-columns: 1fr 34px;
+    gap: 4px;
+    align-items: center;
+    font-size: 10px;
+  }
+  .oxr-name {
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .oxr-val {
+    text-align: right;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .oxr-bar-bg {
+    grid-column: 1 / -1;
+    height: 4px;
+    background: #1f2430;
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .oxr-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #4f8cff, #4fe3ff);
+    border-radius: 999px;
+  }
+  .pane-label {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    background: rgba(15, 17, 21, 0.78);
+    border: 1px solid var(--border);
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    backdrop-filter: blur(6px);
+    pointer-events: none;
+    z-index: 2;
+  }
   #viewport {
     position: relative;
     background: radial-gradient(circle at 50% 42%, #232836 0%, #101319 72%);
     overflow: hidden;
+    min-width: 0;
   }
   #status {
     position: absolute; left: 14px; bottom: 14px;
@@ -339,6 +731,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span class="stats" id="meshStats"></span>
     </div>
     <div class="toolbar">
+      <button id="btnCompare" disabled>Compare Photo</button>
+      <button id="btnTexture" disabled>Photo Texture</button>
       <button id="btnWireframe">Wireframe</button>
       <button id="btnRotate">Auto-Rotate</button>
       <button id="btnResetCam">Reset View</button>
@@ -346,10 +740,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </header>
 
-  <main id="viewport">
-    <div id="loading">Loading GNM Head mesh...</div>
-    <div id="status">Drag to orbit · Scroll to zoom · Right-drag to pan</div>
-  </main>
+  <div id="workspace">
+    <div id="comparePane">
+      <div id="pipelineHeader">
+        <span style="font-size:12px;font-weight:600;color:var(--text)">Reconstruction Pipeline</span>
+        <div id="stepBar">
+          <span class="step-pill" id="pillDetect">1. Face Box</span>
+          <span class="step-pill" id="pillLandmarks">2. 729 Landmarks</span>
+          <span class="step-pill" id="pillGmr">3. 3D Head Overlay</span>
+          <span class="step-pill" id="pillOpenxr">4. OpenXR (68)</span>
+        </div>
+      </div>
+      <div id="pipelineGrid">
+        <div class="pipeline-card">
+          <div class="pipeline-title">1. Input Photo</div>
+          <div class="pipeline-body">
+            <img id="compareImg" alt="Original photo" />
+          </div>
+        </div>
+        <div class="pipeline-card">
+          <div class="pipeline-title">2. 2D Landmarks (Dots + Lines)</div>
+          <div class="pipeline-body">
+            <img id="lmImg" alt="Landmarks photo" />
+            <canvas id="compareCanvas" class="pipeline-overlay-canvas"></canvas>
+          </div>
+        </div>
+        <div class="pipeline-card">
+          <div class="pipeline-title">3. 3D GNM Head Overlay</div>
+          <div class="pipeline-body">
+            <img id="overlayImg" alt="Overlay photo" />
+            <canvas id="overlayGlCanvas" class="pipeline-overlay-canvas"></canvas>
+          </div>
+        </div>
+        <div class="pipeline-card">
+          <div class="pipeline-title">4. OpenXR Blendshapes (68)</div>
+          <div class="pipeline-body">
+            <div id="openxrPanel">
+              <div class="pipeline-placeholder">Run reconstruction to inspect 68 OpenXR blendshapes.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <main id="viewport">
+      <div class="pane-label" id="meshPaneLabel" style="display:none">3D Mesh</div>
+      <div id="loading">Loading GNM Head mesh...</div>
+      <div id="status">Drag to orbit · Scroll to zoom · Right-drag to pan</div>
+    </main>
+  </div>
 
   <aside>
     <div class="tabs">
@@ -378,6 +816,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <label class="check">
           <input type="checkbox" id="applyPhotoPose" checked />
           Apply predicted head pose
+        </label>
+        <label class="check">
+          <input type="checkbox" id="showOverlay" checked />
+          Show face box &amp; landmark dots
         </label>
         <button class="primary" id="btnReconstruct" disabled>Reconstruct 3D Head</button>
         <p class="hint" id="photoStatus">
@@ -525,11 +967,14 @@ function setupScene() {
   rim.position.set(0.2, 1.2, -2.0);
   scene.add(rim);
 
-  window.addEventListener('resize', () => {
+  function resizeRenderer() {
+    if (!viewport.clientWidth || !viewport.clientHeight) return;
     camera.aspect = viewport.clientWidth / viewport.clientHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(viewport.clientWidth, viewport.clientHeight);
-  });
+  }
+  window.addEventListener('resize', resizeRenderer);
+  new ResizeObserver(resizeRenderer).observe(viewport);
 
   function animate() {
     requestAnimationFrame(animate);
@@ -724,15 +1169,291 @@ function buildUI() {
   const photoPreview = document.getElementById('photoPreview');
   const btnReconstruct = document.getElementById('btnReconstruct');
   const photoStatus = document.getElementById('photoStatus');
+  const workspace = document.getElementById('workspace');
+  const compareImg = document.getElementById('compareImg');
+  const lmImg = document.getElementById('lmImg');
+  const overlayImg = document.getElementById('overlayImg');
+  const compareCanvas = document.getElementById('compareCanvas');
+  const compareCtx = compareCanvas.getContext('2d');
+  const overlayGlCanvas = document.getElementById('overlayGlCanvas');
+  const openxrPanel = document.getElementById('openxrPanel');
+  const meshPaneLabel = document.getElementById('meshPaneLabel');
+  const btnCompare = document.getElementById('btnCompare');
+  const showOverlayEl = document.getElementById('showOverlay');
+  const pillDetect = document.getElementById('pillDetect');
+  const pillLandmarks = document.getElementById('pillLandmarks');
+  const pillGmr = document.getElementById('pillGmr');
+  const pillOpenxr = document.getElementById('pillOpenxr');
+
+  let lastBox = null;
+  let lastLandmarks = null;
+  let lastConnectivity = [];
+  let lastImageSize = null;
+  let lastOverlayVerts = null;
+  let lastIntrinsics = null;
+  let defaultVertexColors = null;
+  let projectedVertexColors = null;
+  let usePhotoTexture = false;
+  let visibleLandmarkCount = 0;
+
+  const btnTexture = document.getElementById('btnTexture');
+
+  function applyTextureMode(enabled) {
+    usePhotoTexture = enabled && !!projectedVertexColors;
+    btnTexture.classList.toggle('active', usePhotoTexture);
+    if (!geometry || !defaultVertexColors) return;
+    const src = usePhotoTexture ? projectedVertexColors : defaultVertexColors;
+    geometry.attributes.color.array.set(src);
+    geometry.attributes.color.needsUpdate = true;
+    material.roughness = usePhotoTexture ? 0.78 : 0.62;
+  }
+
+  btnTexture.addEventListener('click', () => {
+    if (!projectedVertexColors) return;
+    applyTextureMode(!usePhotoTexture);
+  });
+
+  let ovRenderer = null, ovScene = null, ovCamera = null, ovGeometry = null, ovMesh = null;
+
+  function setPill(el, state) {
+    el.classList.remove('active', 'done');
+    if (state) el.classList.add(state);
+  }
+
+  function decodeBase64Float32(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Float32Array(bytes.buffer);
+  }
+
+  function drawOverlay() {
+    const w = lmImg.clientWidth;
+    const h = lmImg.clientHeight;
+    if (!w || !h) return;
+    const dpr = window.devicePixelRatio || 1;
+    if (compareCanvas.width !== Math.round(w * dpr) || compareCanvas.height !== Math.round(h * dpr)) {
+      compareCanvas.width = Math.round(w * dpr);
+      compareCanvas.height = Math.round(h * dpr);
+      compareCanvas.style.width = w + 'px';
+      compareCanvas.style.height = h + 'px';
+    }
+    compareCanvas.style.left = lmImg.offsetLeft + 'px';
+    compareCanvas.style.top = lmImg.offsetTop + 'px';
+    compareCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    compareCtx.clearRect(0, 0, w, h);
+
+    if (!showOverlayEl.checked || !lastImageSize) return;
+    const sx = w / lastImageSize[0];
+    const sy = h / lastImageSize[1];
+
+    if (lastBox) {
+      const bx = lastBox.x * sx;
+      const by = lastBox.y * sy;
+      const bw = lastBox.w * sx;
+      const bh = lastBox.h * sy;
+      compareCtx.strokeStyle = 'rgba(53, 196, 139, 0.75)';
+      compareCtx.lineWidth = 1.5;
+      compareCtx.strokeRect(bx, by, bw, bh);
+
+      const c = Math.min(14, bw * 0.2, bh * 0.2);
+      compareCtx.strokeStyle = '#8cf0c6';
+      compareCtx.lineWidth = 2.5;
+      compareCtx.beginPath();
+      compareCtx.moveTo(bx, by + c); compareCtx.lineTo(bx, by); compareCtx.lineTo(bx + c, by);
+      compareCtx.moveTo(bx + bw - c, by); compareCtx.lineTo(bx + bw, by); compareCtx.lineTo(bx + bw, by + c);
+      compareCtx.moveTo(bx, by + bh - c); compareCtx.lineTo(bx, by + bh); compareCtx.lineTo(bx + c, by + bh);
+      compareCtx.moveTo(bx + bw - c, by + bh); compareCtx.lineTo(bx + bw, by + bh); compareCtx.lineTo(bx + bw, by + bh - c);
+      compareCtx.stroke();
+    }
+
+    if (lastLandmarks && visibleLandmarkCount > 0) {
+      const n = Math.min(visibleLandmarkCount, lastLandmarks.length);
+      if (lastConnectivity && lastConnectivity.length > 0 && n === lastLandmarks.length) {
+        compareCtx.strokeStyle = 'rgba(56, 255, 118, 0.55)';
+        compareCtx.lineWidth = 0.8;
+        compareCtx.beginPath();
+        for (let i = 0; i < lastConnectivity.length; i++) {
+          const a = lastConnectivity[i][0];
+          const b = lastConnectivity[i][1];
+          if (a < n && b < n) {
+            const p0 = lastLandmarks[a];
+            const p1 = lastLandmarks[b];
+            compareCtx.moveTo(p0[0] * sx, p0[1] * sy);
+            compareCtx.lineTo(p1[0] * sx, p1[1] * sy);
+          }
+        }
+        compareCtx.stroke();
+      }
+      compareCtx.fillStyle = '#5cff8d';
+      for (let i = 0; i < n; i++) {
+        const pt = lastLandmarks[i];
+        compareCtx.beginPath();
+        compareCtx.arc(pt[0] * sx, pt[1] * sy, 1.35, 0, Math.PI * 2);
+        compareCtx.fill();
+      }
+    }
+  }
+
+  function renderHeadOverlay() {
+    if (!lastOverlayVerts || !lastIntrinsics || !lastImageSize || !geometry) return;
+    const w = overlayImg.clientWidth;
+    const h = overlayImg.clientHeight;
+    if (!w || !h) return;
+
+    if (!ovRenderer) {
+      ovRenderer = new THREE.WebGLRenderer({ canvas: overlayGlCanvas, alpha: true, antialias: true });
+      ovScene = new THREE.Scene();
+      ovCamera = new THREE.Camera();
+      const hemi = new THREE.HemisphereLight(0xdceeff, 0x1e2c3f, 1.15);
+      const key = new THREE.DirectionalLight(0xffffff, 1.35);
+      key.position.set(0.8, 1.2, 1.5);
+      const rim = new THREE.DirectionalLight(0x88ccff, 0.65);
+      rim.position.set(-1.2, -0.5, 0.8);
+      ovScene.add(hemi, key, rim);
+      ovGeometry = new THREE.BufferGeometry();
+      ovGeometry.setAttribute('position', new THREE.BufferAttribute(lastOverlayVerts.slice(), 3));
+      ovGeometry.setIndex(geometry.index.clone());
+      ovGeometry.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x3b9eff,
+        roughness: 0.55,
+        metalness: 0.05,
+        transparent: true,
+        opacity: 0.86,
+      });
+      ovMesh = new THREE.Mesh(ovGeometry, mat);
+      ovScene.add(ovMesh);
+    } else {
+      ovGeometry.attributes.position.array.set(lastOverlayVerts);
+      ovGeometry.attributes.position.needsUpdate = true;
+      ovGeometry.computeVertexNormals();
+    }
+
+    overlayGlCanvas.style.left = overlayImg.offsetLeft + 'px';
+    overlayGlCanvas.style.top = overlayImg.offsetTop + 'px';
+    ovRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    ovRenderer.setSize(w, h, false);
+    overlayGlCanvas.style.width = w + 'px';
+    overlayGlCanvas.style.height = h + 'px';
+
+    const imgW = lastImageSize[0];
+    const imgH = lastImageSize[1];
+    const { fx, fy, cx, cy } = lastIntrinsics;
+    const near = 0.05, far = 20.0;
+    const m = new THREE.Matrix4();
+    m.set(
+      2 * fx / imgW, 0, 1 - 2 * cx / imgW, 0,
+      0, 2 * fy / imgH, 2 * cy / imgH - 1, 0,
+      0, 0, -(far + near) / (far - near), -2 * far * near / (far - near),
+      0, 0, -1, 0
+    );
+    ovCamera.projectionMatrix.copy(m);
+    ovCamera.projectionMatrixInverse.copy(m).invert();
+    ovRenderer.setClearColor(0x000000, 0);
+    ovRenderer.render(ovScene, ovCamera);
+  }
+
+  function clearHeadOverlay() {
+    if (ovRenderer) {
+      ovRenderer.setClearColor(0x000000, 0);
+      ovRenderer.clear();
+    }
+  }
+
+  function renderOpenXRPanel(blendshapes) {
+    const sorted = [...blendshapes].sort((a, b) => b.value - a.value);
+    openxrPanel.innerHTML = '';
+    sorted.forEach(item => {
+      const row = document.createElement('div');
+      row.className = 'oxr-row';
+      const name = document.createElement('span');
+      name.className = 'oxr-name';
+      name.textContent = item.name.replace(/_/g, ' ');
+      const val = document.createElement('span');
+      val.className = 'oxr-val';
+      val.textContent = item.value.toFixed(2);
+      const bg = document.createElement('div');
+      bg.className = 'oxr-bar-bg';
+      const fill = document.createElement('div');
+      fill.className = 'oxr-bar-fill';
+      fill.style.width = `${Math.round(item.value * 100)}%`;
+      bg.appendChild(fill);
+      row.append(name, val, bg);
+      openxrPanel.appendChild(row);
+    });
+  }
+
+  new ResizeObserver(() => {
+    drawOverlay();
+    renderHeadOverlay();
+  }).observe(lmImg);
+  new ResizeObserver(renderHeadOverlay).observe(overlayImg);
+  showOverlayEl.addEventListener('change', drawOverlay);
+
+  function animateLandmarks(total) {
+    return new Promise(resolve => {
+      visibleLandmarkCount = 0;
+      const start = performance.now();
+      const duration = 650;
+      function frame(now) {
+        const t = Math.min(1, (now - start) / duration);
+        visibleLandmarkCount = Math.round(t * total);
+        drawOverlay();
+        if (t < 1) {
+          requestAnimationFrame(frame);
+        } else {
+          resolve();
+        }
+      }
+      requestAnimationFrame(frame);
+    });
+  }
+
+  function setCompareMode(enabled) {
+    workspace.classList.toggle('compare', enabled);
+    btnCompare.classList.toggle('active', enabled);
+    meshPaneLabel.style.display = enabled ? 'block' : 'none';
+    requestAnimationFrame(() => {
+      drawOverlay();
+      renderHeadOverlay();
+    });
+  }
+
+  btnCompare.addEventListener('click', () => {
+    if (!selectedImageDataUrl) return;
+    setCompareMode(!workspace.classList.contains('compare'));
+  });
 
   function handlePhotoFile(file) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       selectedImageDataUrl = reader.result;
+      lastBox = null;
+      lastLandmarks = null;
+      lastConnectivity = [];
+      lastImageSize = null;
+      lastOverlayVerts = null;
+      lastIntrinsics = null;
+      visibleLandmarkCount = 0;
+      setPill(pillDetect, null);
+      setPill(pillLandmarks, null);
+      setPill(pillGmr, null);
+      setPill(pillOpenxr, null);
+      clearHeadOverlay();
+      openxrPanel.innerHTML = '<div class="pipeline-placeholder">Run reconstruction to inspect 68 OpenXR blendshapes.</div>';
       photoPreview.src = selectedImageDataUrl;
       photoPreview.style.display = 'block';
+      compareImg.src = selectedImageDataUrl;
+      lmImg.onload = drawOverlay;
+      lmImg.src = selectedImageDataUrl;
+      overlayImg.onload = renderHeadOverlay;
+      overlayImg.src = selectedImageDataUrl;
+      btnCompare.disabled = false;
       btnReconstruct.disabled = false;
+      setCompareMode(true);
+      drawOverlay();
       photoStatus.textContent = `Loaded: ${file.name} (${Math.round(file.size / 1024)} KB). Click "Reconstruct 3D Head".`;
     };
     reader.readAsDataURL(file);
@@ -756,17 +1477,67 @@ function buildUI() {
     const landmark_preset = document.getElementById('landmarkPreset').value;
     const applyPose = document.getElementById('applyPhotoPose').checked;
     btnReconstruct.disabled = true;
-    photoStatus.textContent = 'Running GLR + GMR (first run downloads models — see terminal for progress)...';
-    statusEl.textContent = 'Reconstructing 3D head from photo...';
+    lastBox = null;
+    lastLandmarks = null;
+    lastConnectivity = [];
+    lastOverlayVerts = null;
+    lastIntrinsics = null;
+    visibleLandmarkCount = 0;
+    clearHeadOverlay();
+    setCompareMode(true);
+    drawOverlay();
+    setPill(pillDetect, null);
+    setPill(pillLandmarks, null);
+    setPill(pillGmr, null);
+    setPill(pillOpenxr, null);
+
     try {
       const base64 = selectedImageDataUrl.split(',')[1];
-      const res = await fetch('/api/predict_image', {
+
+      // Step 1: Face Detection
+      setPill(pillDetect, 'active');
+      photoStatus.textContent = 'Step 1/4: Detecting face bounding box...';
+      statusEl.textContent = 'Step 1/4: Detecting face...';
+      const r1 = await fetch('/api/step_detect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ image_base64: base64, landmark_preset }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Prediction failed');
+      const det = await r1.json();
+      if (!r1.ok) throw new Error(det.error || 'Face detection failed');
+      lastImageSize = det.image_size;
+      lastBox = det.box;
+      setPill(pillDetect, 'done');
+      drawOverlay();
+
+      // Step 2: 729 Dense 2D Landmarks + contour lines
+      setPill(pillLandmarks, 'active');
+      photoStatus.textContent = 'Step 2/4: Predicting 729 dense facial landmarks...';
+      statusEl.textContent = 'Step 2/4: Placing landmark dots & contours...';
+      const r2 = await fetch('/api/step_landmarks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ landmark_preset }),
+      });
+      const lm = await r2.json();
+      if (!r2.ok) throw new Error(lm.error || 'Landmark prediction failed');
+      lastLandmarks = lm.landmarks;
+      lastConnectivity = lm.connectivity || [];
+      await animateLandmarks(lastLandmarks.length);
+      setPill(pillLandmarks, 'done');
+
+      // Step 3: 3D Head Reconstruction (GMR) + projected overlay
+      setPill(pillGmr, 'active');
+      photoStatus.textContent = 'Step 3/4: Reconstructing 3D head mesh (GMR)...';
+      statusEl.textContent = 'Step 3/4: Fitting 3D GNM Head & overlay...';
+      const r3 = await fetch('/api/step_gmr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await r3.json();
+      if (!r3.ok) throw new Error(data.error || '3D reconstruction failed');
+
       identity = data.identity;
       baseExpression = data.expression;
       exprScale = 1.0;
@@ -777,9 +1548,36 @@ function buildUI() {
       } else {
         rotations = info.joint_names.map(() => [0, 0, 0]);
       }
+      if (data.overlay_vertices_b64 && data.camera_intrinsics) {
+        lastOverlayVerts = decodeBase64Float32(data.overlay_vertices_b64);
+        lastIntrinsics = data.camera_intrinsics;
+        renderHeadOverlay();
+      }
+      if (data.projected_colors_b64) {
+        projectedVertexColors = decodeBase64Float32(data.projected_colors_b64);
+        btnTexture.disabled = false;
+        applyTextureMode(true);
+      }
       syncSliders();
       await evaluateMesh();
-      photoStatus.textContent = 'Done! You can now refine the result in the Identity, Expression, and Pose tabs or export .OBJ.';
+      resetCamera();
+      setPill(pillGmr, 'done');
+
+      // Step 4: OpenXR 68 Blendshapes
+      setPill(pillOpenxr, 'active');
+      photoStatus.textContent = 'Step 4/4: Mapping 68 OpenXR blendshapes...';
+      statusEl.textContent = 'Step 4/4: Computing OpenXR blendshapes...';
+      const r4 = await fetch('/api/step_openxr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expression: data.expression }),
+      });
+      const oxr = await r4.json();
+      if (!r4.ok) throw new Error(oxr.error || 'OpenXR mapping failed');
+      renderOpenXRPanel(oxr.blendshapes);
+      setPill(pillOpenxr, 'done');
+
+      photoStatus.textContent = `Done! ${lastLandmarks.length} landmarks, 3D overlay, and 68 OpenXR blendshapes ready.`;
     } catch (err) {
       photoStatus.textContent = 'Error: ' + err.message;
       statusEl.textContent = 'Reconstruction failed: ' + err.message;
@@ -904,6 +1702,7 @@ async function init() {
   const verts = new Float32Array(meshBuf, vOffset, nv * 3).slice();
   const indices = new Uint32Array(meshBuf, iOffset, nt * 3).slice();
   const colors = new Float32Array(meshBuf, cOffset, nv * 3).slice();
+  defaultVertexColors = colors.slice();
 
   geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(verts, 3));
@@ -1001,6 +1800,37 @@ def make_handler(state: GNMState):
             vec = state.expr_sampler.sample_expression(expr, num_samples=1)[0]
           self._send_bytes(
               json.dumps({"expression": vec.tolist()}).encode("utf-8"),
+              "application/json",
+          )
+        elif self.path == "/api/step_detect":
+          img_b64 = payload.get("image_base64", "")
+          if not img_b64:
+            raise ValueError("Missing image_base64 field.")
+          landmark_preset = payload.get("landmark_preset", "edge_xxs")
+          result = state.step_detect(
+              base64.b64decode(img_b64), landmark_preset=landmark_preset
+          )
+          self._send_bytes(
+              json.dumps(result).encode("utf-8"),
+              "application/json",
+          )
+        elif self.path == "/api/step_landmarks":
+          landmark_preset = payload.get("landmark_preset", "edge_xxs")
+          result = state.step_landmarks(landmark_preset=landmark_preset)
+          self._send_bytes(
+              json.dumps(result).encode("utf-8"),
+              "application/json",
+          )
+        elif self.path == "/api/step_gmr":
+          result = state.step_gmr()
+          self._send_bytes(
+              json.dumps(result).encode("utf-8"),
+              "application/json",
+          )
+        elif self.path == "/api/step_openxr":
+          result = state.step_openxr(expression=payload.get("expression"))
+          self._send_bytes(
+              json.dumps(result).encode("utf-8"),
               "application/json",
           )
         elif self.path == "/api/predict_image":
