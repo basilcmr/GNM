@@ -5,6 +5,7 @@ Run with:
 """
 
 import argparse
+import base64
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -45,11 +46,78 @@ class GNMState:
     )
     self.expr_sampler = semantic_sampler.ExpressionSampler()
     self.id_sampler = semantic_sampler.IdentitySampler()
+    self._landmark_models = {}
+    self._gmr_model = None
+    self._predict_lock = threading.Lock()
     print(
         f"Ready: {self.template_vertices.shape[0]} vertices,"
         f" {self.triangles.shape[0]} triangles,"
         f" id_dim={self.gnm.identity_dim}, expr_dim={self.gnm.expression_dim}."
     )
+
+  def _ensure_predictors(self, landmark_preset: str):
+    """Lazy-loads GLR and GMR models on first image upload."""
+    from gnm.prediction.models import catalog
+    from gnm.prediction.predictors import gmr
+    from gnm.prediction.predictors import landmarks
+
+    preset_enum = catalog.LandmarkModelPreset(landmark_preset)
+    if landmark_preset not in self._landmark_models:
+      print(f"Loading GLR landmark model ({landmark_preset})...")
+      self._landmark_models[landmark_preset] = landmarks.LandmarkModel.from_remote(
+          version=gnm_numpy.GNMMajorVersion.V4,
+          variant=gnm_numpy.GNMVariant.HEAD,
+          preset=preset_enum,
+      )
+    if self._gmr_model is None:
+      print("Loading GMR 3D head model (vit_large)...")
+      self._gmr_model = gmr.GMRModel.from_remote(
+          version=gnm_numpy.GNMMajorVersion.V4,
+          variant=gnm_numpy.GNMVariant.HEAD,
+          preset=catalog.GMRModelPreset.VIT_LARGE,
+          signature="inference_with_camera_to_image",
+      )
+    return self._landmark_models[landmark_preset], self._gmr_model
+
+  def predict_from_image(
+      self, image_bytes: bytes, landmark_preset: str = "edge_xxs"
+  ):
+    """Predicts GNM Head identity, expression, and pose from a portrait image."""
+    from gnm.prediction.predictors.core import camera
+    from gnm.prediction.predictors.detectors import iterative_detector
+    from PIL import Image, ImageOps
+
+    pil_img = Image.open(io.BytesIO(image_bytes))
+    pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+    image = np.asarray(pil_img, dtype=np.uint8)
+    height, width = image.shape[:2]
+
+    with self._predict_lock:
+      landmark_model, gmr_model = self._ensure_predictors(landmark_preset)
+      detector = iterative_detector.IterativeDetector(model=landmark_model)
+      boxes = detector.predict_from_image(image)
+      if not boxes:
+        raise ValueError(
+            "No face detected in the image. Try a clearer front-facing portrait."
+        )
+      roi = gmr_model.roi_from_box(boxes[0])
+      intrinsics = camera.PinholeIntrinsics.from_image_sizes([(width, height)])
+      prediction = gmr_model.predict_from_rois(
+          [image],
+          [roi],
+          camera_to_image=intrinsics.crop([roi]),
+      )
+
+    return {
+        "identity": np.asarray(prediction.identity[0], dtype=np.float32).tolist(),
+        "expression": np.asarray(
+            prediction.expression[0], dtype=np.float32
+        ).tolist(),
+        "rotations": np.asarray(
+            prediction.rotations[0], dtype=np.float32
+        ).tolist(),
+        "image_size": [int(width), int(height)],
+    }
 
   def info(self):
     center = self.template_vertices.mean(axis=0).tolist()
@@ -202,14 +270,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
     overflow: hidden;
   }
   .tabs {
-    display: grid; grid-template-columns: repeat(4, 1fr);
+    display: grid; grid-template-columns: repeat(5, 1fr);
     border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
   .tab {
-    border: none; border-radius: 0; padding: 11px 6px;
-    background: transparent; color: var(--muted); font-weight: 600; font-size: 12px;
+    border: none; border-radius: 0; padding: 11px 4px;
+    background: transparent; color: var(--muted); font-weight: 600; font-size: 11px;
     border-bottom: 2px solid transparent;
+  }
+  .dropzone {
+    border: 1.5px dashed var(--border); border-radius: var(--radius);
+    padding: 16px 12px; text-align: center; color: var(--muted);
+    cursor: pointer; transition: 0.15s ease; background: rgba(15, 17, 21, 0.4);
+  }
+  .dropzone:hover, .dropzone.dragover {
+    border-color: var(--accent); color: var(--text); background: rgba(79, 140, 255, 0.08);
+  }
+  #photoPreview {
+    display: none; width: 100%; max-height: 220px; object-fit: contain;
+    border-radius: 8px; background: #0b0d11; border: 1px solid var(--border);
+  }
+  .hint { font-size: 11px; color: var(--muted); line-height: 1.45; margin: 0; }
+  label.check {
+    display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted);
+    cursor: pointer;
   }
   .tab.active {
     color: #fff; background: var(--panel-2); border-bottom-color: var(--accent);
@@ -268,13 +353,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <aside>
     <div class="tabs">
-      <button class="tab active" data-tab="semantic">Semantic</button>
+      <button class="tab active" data-tab="photo">Photo</button>
+      <button class="tab" data-tab="semantic">Semantic</button>
       <button class="tab" data-tab="identity">Identity</button>
       <button class="tab" data-tab="expression">Expression</button>
       <button class="tab" data-tab="pose">Pose</button>
     </div>
 
-    <div class="tab-body active" id="tab-semantic">
+    <div class="tab-body active" id="tab-photo">
+      <div class="card">
+        <h3>Upload Portrait</h3>
+        <div class="dropzone" id="dropzone">
+          Click or drop a JPG / PNG / WebP face photo
+          <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp" hidden />
+        </div>
+        <img id="photoPreview" alt="Uploaded portrait preview" />
+        <div class="slider-group">
+          <div class="slider-label"><span>Face Detector (GLR)</span></div>
+          <select id="landmarkPreset">
+            <option value="edge_xxs">edge_xxs (~33 MB, fast)</option>
+            <option value="vit_large">vit_large (~1.6 GB, accurate)</option>
+          </select>
+        </div>
+        <label class="check">
+          <input type="checkbox" id="applyPhotoPose" checked />
+          Apply predicted head pose
+        </label>
+        <button class="primary" id="btnReconstruct" disabled>Reconstruct 3D Head</button>
+        <p class="hint" id="photoStatus">
+          First run downloads GMR (~1.9 GB) and the selected GLR model to <code>~/.cache/gnm/prediction/</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="tab-body" id="tab-semantic">
       <div class="card">
         <h3>Identity Sampler</h3>
         <div class="row">
@@ -606,6 +718,76 @@ function buildUI() {
   document.getElementById('btnSampleId').addEventListener('click', sampleIdentity);
   document.getElementById('btnSampleExpr').addEventListener('click', sampleExpression);
 
+  let selectedImageDataUrl = null;
+  const dropzone = document.getElementById('dropzone');
+  const photoInput = document.getElementById('photoInput');
+  const photoPreview = document.getElementById('photoPreview');
+  const btnReconstruct = document.getElementById('btnReconstruct');
+  const photoStatus = document.getElementById('photoStatus');
+
+  function handlePhotoFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      selectedImageDataUrl = reader.result;
+      photoPreview.src = selectedImageDataUrl;
+      photoPreview.style.display = 'block';
+      btnReconstruct.disabled = false;
+      photoStatus.textContent = `Loaded: ${file.name} (${Math.round(file.size / 1024)} KB). Click "Reconstruct 3D Head".`;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  dropzone.addEventListener('click', () => photoInput.click());
+  photoInput.addEventListener('change', () => handlePhotoFile(photoInput.files[0]));
+  dropzone.addEventListener('dragover', e => {
+    e.preventDefault();
+    dropzone.classList.add('dragover');
+  });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+  dropzone.addEventListener('drop', e => {
+    e.preventDefault();
+    dropzone.classList.remove('dragover');
+    handlePhotoFile(e.dataTransfer.files[0]);
+  });
+
+  btnReconstruct.addEventListener('click', async () => {
+    if (!selectedImageDataUrl) return;
+    const landmark_preset = document.getElementById('landmarkPreset').value;
+    const applyPose = document.getElementById('applyPhotoPose').checked;
+    btnReconstruct.disabled = true;
+    photoStatus.textContent = 'Running GLR + GMR (first run downloads models — see terminal for progress)...';
+    statusEl.textContent = 'Reconstructing 3D head from photo...';
+    try {
+      const base64 = selectedImageDataUrl.split(',')[1];
+      const res = await fetch('/api/predict_image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_base64: base64, landmark_preset }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Prediction failed');
+      identity = data.identity;
+      baseExpression = data.expression;
+      exprScale = 1.0;
+      document.getElementById('exprScale').value = 1;
+      document.getElementById('exprScaleVal').textContent = '1.00';
+      if (applyPose && data.rotations) {
+        rotations = data.rotations;
+      } else {
+        rotations = info.joint_names.map(() => [0, 0, 0]);
+      }
+      syncSliders();
+      await evaluateMesh();
+      photoStatus.textContent = 'Done! You can now refine the result in the Identity, Expression, and Pose tabs or export .OBJ.';
+    } catch (err) {
+      photoStatus.textContent = 'Error: ' + err.message;
+      statusEl.textContent = 'Reconstruction failed: ' + err.message;
+    } finally {
+      btnReconstruct.disabled = false;
+    }
+  });
+
   const exprScaleEl = document.getElementById('exprScale');
   const exprScaleVal = document.getElementById('exprScaleVal');
   exprScaleEl.addEventListener('input', () => {
@@ -819,6 +1001,18 @@ def make_handler(state: GNMState):
             vec = state.expr_sampler.sample_expression(expr, num_samples=1)[0]
           self._send_bytes(
               json.dumps({"expression": vec.tolist()}).encode("utf-8"),
+              "application/json",
+          )
+        elif self.path == "/api/predict_image":
+          img_b64 = payload.get("image_base64", "")
+          if not img_b64:
+            raise ValueError("Missing image_base64 field.")
+          landmark_preset = payload.get("landmark_preset", "edge_xxs")
+          result = state.predict_from_image(
+              base64.b64decode(img_b64), landmark_preset=landmark_preset
+          )
+          self._send_bytes(
+              json.dumps(result).encode("utf-8"),
               "application/json",
           )
         elif self.path == "/api/export_obj":
