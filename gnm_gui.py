@@ -921,6 +921,10 @@ let scene, camera, renderer, controls, mesh, material, geometry;
 let autoRotate = false;
 let evalPending = false;
 let evalInFlight = false;
+let defaultVertexColors = null;
+let projectedVertexColors = null;
+let usePhotoTexture = false;
+const btnTexture = document.getElementById('btnTexture');
 const idSliderEls = [];
 const exprSliderEls = [];
 const poseSliderEls = [];
@@ -1191,12 +1195,7 @@ function buildUI() {
   let lastImageSize = null;
   let lastOverlayVerts = null;
   let lastIntrinsics = null;
-  let defaultVertexColors = null;
-  let projectedVertexColors = null;
-  let usePhotoTexture = false;
   let visibleLandmarkCount = 0;
-
-  const btnTexture = document.getElementById('btnTexture');
 
   function applyTextureMode(enabled) {
     usePhotoTexture = enabled && !!projectedVertexColors;
